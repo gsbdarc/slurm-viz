@@ -27,6 +27,8 @@ import {
   Cell,
 } from "recharts";
 import ChartFigure, { fmtCount, peak } from "./ChartFigure";
+import { clusterEvents, fmtMem, fmtWall, msOf, slurmTimeMin } from "../lib/clusterEvents";
+import { markersFor, markerLines, markerMargin, MarkerBadge, MarkerToggle, useMarkerShow, shownEvents } from "./EventMarkers";
 
 /**
  * Colours. One hue per job, so a colour means the same thing in every chart on the tab:
@@ -55,7 +57,6 @@ function dayStr(v) {
   return String(v).slice(0, 10);
 }
 
-const msOf = (t) => Date.parse(`${String(t).replace(" ", "T").slice(0, 19)}${String(t).length === 10 ? "T00:00:00" : ""}Z`);
 
 function fmtDate(t, withYear = true) {
   return new Date(msOf(t)).toLocaleDateString("en-US", {
@@ -69,32 +70,9 @@ function fmtTime(t) {
   });
 }
 
-function fmtMem(mb) {
-  if (mb == null) return "—";
-  // Limits are set in whole GB (Slurm's 3000G is 3,072,000 MB): keep them in GB, as Slurm shows them.
-  if (mb % 1024 === 0 && mb < 10000 * 1024) return `${fmtCount(mb / 1024)} GB`;
-  const tb = mb / 1024 / 1024;
-  if (tb >= 1) return `${tb.toFixed(tb >= 10 ? 0 : 1)} TB`;
-  return `${fmtCount(mb / 1024)} GB`;
-}
-
 function fmtPct(part, whole) {
   if (!whole) return "—";
   return `${Math.round((100 * part) / whole)}%`;
-}
-
-function fmtWall(min) {
-  if (min == null) return "—";
-  if (min % 1440 === 0) return `${min / 1440} day${min === 1440 ? "" : "s"}`;
-  if (min % 60 === 0) return `${min / 60} h`;
-  return `${min} min`;
-}
-
-/** Slurm's `D-HH:MM:SS` / `HH:MM:SS` / `MM:SS` time limit in minutes; null for UNLIMITED or blank. */
-function slurmTimeMin(t) {
-  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(String(t ?? ""));
-  if (!m) return null;
-  return (+(m[1] || 0)) * 1440 + (+(m[2] || 0)) * 60 + (+m[3]) + Math.round((+m[4]) / 60);
 }
 
 /**
@@ -111,11 +89,6 @@ function partitionLimit(period, qos) {
   return { min: mins.length ? Math.max(...mins) : null, via: offered.map(([n]) => n).join(", ") };
 }
 
-function fmtHours(msSpan) {
-  const h = msSpan / 3600e3;
-  return h < 1 ? `${Math.round(h * 60)} min` : `${h < 10 ? h.toFixed(1) : Math.round(h)} h`;
-}
-
 function fmtTres(t) {
   if (!t || !Object.keys(t).length) return "—";
   const parts = [];
@@ -123,150 +96,6 @@ function fmtTres(t) {
   if (t.mem_mb != null) parts.push(fmtMem(t.mem_mb));
   if (t.gpu != null) parts.push(`${t.gpu} GPU${t.gpu === 1 ? "" : "s"}`);
   return parts.join(", ") || "—";
-}
-
-// ---------------------------------------------------------------------------------- changes
-
-/** How each QOS field reads in the change list. TRES limits are split per resource. */
-const QOS_FIELDS = {
-  max_tres_pu: { label: "per user", tres: true },
-  grp_tres: { label: "QOS-wide", tres: true },
-  min_tres_pj: { label: "per-job minimum", tres: true },
-  max_tres_run_mins_pu: { label: "per-user running CPU-minutes", tres: true, plain: true },
-  max_jobs_pu: { label: "running jobs per user" },
-  max_submit_pu: { label: "queued jobs per user" },
-  max_wall_min: { label: "max run time", fmt: fmtWall },
-  priority: { label: "priority" },
-  max_jobs_accrue_pu: { label: "jobs gaining priority per user" },
-};
-const TRES_LABEL = { cpu: "CPUs", mem_mb: "memory", gpu: "GPUs" };
-
-function tresValue(key, v, plain) {
-  if (v == null) return "none";
-  if (plain) return fmtCount(v);
-  return key === "mem_mb" ? fmtMem(v) : fmtCount(v);
-}
-
-/** One QOS change as a sentence, given the settings before it. */
-function describeQosChange(ch, before) {
-  if (ch.action === "add") return `QOS ${ch.qos} created`;
-  if (ch.action === "remove") return `QOS ${ch.qos} removed`;
-  const parts = [];
-  for (const [field, after] of Object.entries(ch.set)) {
-    const spec = QOS_FIELDS[field];
-    if (!spec) continue;
-    const prev = before?.[field];
-    if (spec.tres) {
-      const keys = new Set([...Object.keys(prev || {}), ...Object.keys(after || {})]);
-      for (const k of keys) {
-        if (!TRES_LABEL[k]) continue;
-        const a = prev?.[k];
-        const b = after?.[k];
-        if (a === b) continue;
-        const what = spec.plain ? spec.label : `${spec.label} ${TRES_LABEL[k]}`;
-        parts.push(a == null ? `${what} capped at ${tresValue(k, b, spec.plain)}` : `${what} ${tresValue(k, a, spec.plain)} → ${tresValue(k, b, spec.plain)}`);
-      }
-    } else if (prev !== after) {
-      const f = spec.fmt || ((v) => (v == null ? "none" : fmtCount(v)));
-      parts.push(prev === undefined ? `${spec.label} set to ${f(after)}` : `${spec.label} ${f(prev)} → ${f(after)}`);
-    }
-  }
-  return parts.length ? `QOS ${ch.qos}: ${parts.join("; ")}` : null;
-}
-
-/** Node and partition differences between two config periods, as short sentences. */
-function describeConfigChange(prev, cur) {
-  const out = [];
-  const prevNodes = prev.nodes;
-  const curNodes = cur.nodes;
-  const partsOf = (p, n) => Object.keys(p.partitions).filter((k) => p.partitions[k].nodes.includes(n)).sort();
-  for (const n of Object.keys(curNodes).sort()) {
-    const s = curNodes[n];
-    if (!prevNodes[n]) {
-      const where = partsOf(cur, n);
-      out.push(`Added ${n} (${s.cpus} CPUs, ${fmtMem(s.mem_mb)}${s.gpus ? `, ${s.gpus} GPUs` : ""})${where.length ? ` to ${where.join(", ")}` : ""}`);
-      continue;
-    }
-    const p = prevNodes[n];
-    if (p.cpus !== s.cpus) out.push(`${n}: ${p.cpus} → ${s.cpus} CPUs`);
-    if (p.gpus !== s.gpus) out.push(`${n}: ${p.gpus} → ${s.gpus} GPUs`);
-    if (Math.abs(p.mem_mb - s.mem_mb) > 0.05 * p.mem_mb) out.push(`${n}: memory ${fmtMem(p.mem_mb)} → ${fmtMem(s.mem_mb)}`);
-    const a = partsOf(prev, n).join(", ");
-    const b = partsOf(cur, n).join(", ");
-    if (a !== b) out.push(`${n} moved from ${a || "no partition"} to ${b || "no partition"}`);
-  }
-  for (const n of Object.keys(prevNodes).sort()) {
-    if (!curNodes[n]) out.push(`Removed ${n} (${prevNodes[n].cpus} CPUs)`);
-  }
-  for (const name of Object.keys(cur.partitions).sort()) {
-    const a = prev.partitions[name];
-    const b = cur.partitions[name];
-    if (!a) {
-      out.push(`New partition ${name}`);
-      continue;
-    }
-    if (a.max_time !== b.max_time && a.max_time && b.max_time) out.push(`${name}: max run time ${a.max_time} → ${b.max_time}`);
-    if (a.def_mem_per_cpu !== b.def_mem_per_cpu && a.def_mem_per_cpu && b.def_mem_per_cpu) {
-      out.push(`${name}: default memory per CPU ${fmtCount(a.def_mem_per_cpu)} → ${fmtCount(b.def_mem_per_cpu)} MB`);
-    }
-    if (a.qos !== b.qos && a.qos && b.qos) out.push(`${name}: QOS ${a.qos} → ${b.qos}`);
-  }
-  for (const name of Object.keys(prev.partitions)) {
-    if (!cur.partitions[name]) out.push(`Partition ${name} removed`);
-  }
-  return out;
-}
-
-/**
- * Stretches when a pool had less than half its installed CPUs, merged across pools when they
- * overlap. Shorter than 30 minutes is dropped: Slurm logs a node as down for seconds at a time while
- * it reboots.
- */
-function majorOutages(config, pools, avail) {
-  const per = [];
-  for (const pool of pools) {
-    let cur = null;
-    for (const s of avail.filter((x) => x.pool === pool.id)) {
-      const inst = periodTotals(configAt(config, s.from), pool).cpus;
-      const bad = inst > 0 && s.cpus < 0.5 * inst;
-      const maint = (s.maint ?? []).length > 0;
-      if (bad && cur && cur.to === s.from) {
-        cur.to = s.to;
-        cur.min = Math.min(cur.min, s.cpus);
-        cur.maint = cur.maint || maint;
-      } else if (bad) {
-        cur = { pools: [pool], from: s.from, to: s.to, min: s.cpus, inst, maint };
-        per.push(cur);
-      } else {
-        cur = null;
-      }
-    }
-  }
-  const long = per.filter((o) => msOf(o.to) - msOf(o.from) >= 30 * 60e3).sort((a, b) => (a.from < b.from ? -1 : 1));
-  const merged = [];
-  for (const o of long) {
-    const last = merged.at(-1);
-    if (last && o.from < last.to) {
-      last.to = o.to > last.to ? o.to : last.to;
-      last.pools.push(...o.pools);
-      last.all = last.all && o.min === 0;
-      last.maint = last.maint || o.maint;
-    } else {
-      merged.push({ ...o, pools: [...o.pools], all: o.min === 0 });
-    }
-  }
-  return merged.map((o) => {
-    const both = o.pools.length >= pools.length;
-    const span = fmtHours(msOf(o.to) - msOf(o.from));
-    if (o.maint) {
-      const scope = both ? "whole cluster" : o.pools[0].label.replace(/ \(.*\)$/, "");
-      return { at: o.from, kind: "maint", text: `Maintenance: ${scope} reserved for ${span}` };
-    }
-    const what = both
-      ? o.all ? "Whole cluster down" : "Most of the cluster down"
-      : `${o.all ? "All" : "Most"} ${o.pools[0].label.replace(/ \(.*\)$/, "")} down`;
-    return { at: o.from, kind: "outage", text: `${what} for ${span}` };
-  });
 }
 
 // ---------------------------------------------------------------------------------- tooltips
@@ -340,7 +169,7 @@ function weekly(series) {
   });
 }
 
-function BusyChart({ series: daily, unit, color, summary, secondLabel }) {
+function BusyChart({ series: daily, unit, color, summary, secondLabel, markers = [] }) {
   const long = daily.length > 120;
   const series = (long ? weekly(daily) : daily).map((r) => ({ ...r, second: secondLabel(r) }));
   return (
@@ -354,7 +183,7 @@ function BusyChart({ series: daily, unit, color, summary, secondLabel }) {
       />
       <ChartFigure summary={summary}>
         <ResponsiveContainer width="100%" height={230}>
-          <ComposedChart data={series} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <ComposedChart data={series} margin={{ top: markerMargin(markers), right: 8, left: 0, bottom: 0 }}>
             <CartesianGrid stroke="#E5E5E5" vertical={false} />
             <XAxis
               dataKey="day"
@@ -367,6 +196,7 @@ function BusyChart({ series: daily, unit, color, summary, secondLabel }) {
             <Area isAnimationActive={false} type="step" dataKey="inUse" stroke={color} strokeWidth={2} fill={color} fillOpacity={0.25} />
             <Line isAnimationActive={false} type="step" dataKey="installed" stroke={GREY} strokeWidth={1.5} strokeDasharray="4 3" dot={false} />
             <Line isAnimationActive={false} type="step" dataKey="available" stroke={INK} strokeWidth={2} dot={false} />
+            {markerLines(markers)}
           </ComposedChart>
         </ResponsiveContainer>
       </ChartFigure>
@@ -386,6 +216,7 @@ function BusyChart({ series: daily, unit, color, summary, secondLabel }) {
  */
 export default function OverviewDashboard({ cluster, startDate, endDate, node, group }) {
   const pools = cluster.pools;
+  const [show, setShow] = useMarkerShow();
 
   const { data, loading, error } = useRedivisQuery(
     () => getOverview(cluster, startDate, endDate),
@@ -469,31 +300,12 @@ export default function OverviewDashboard({ cluster, startDate, endDate, node, g
       ? [...cfg.cluster_tres].sort((a, b) => (a.from < b.from ? -1 : 1))[0].from.slice(0, 10)
       : null;
 
-    // What changed in the range.
-    const inRange = (t) => t >= `${start}T00:00:00` && t < `${end}T00:00:00`;
-    const changes = [];
-    let outages = [];
-    if (cfg) {
-      const sorted = [...cfg.periods].sort((a, b) => (a.from < b.from ? -1 : 1));
-      for (let i = 1; i < sorted.length; i++) {
-        if (!inRange(sorted[i].from)) continue;
-        for (const text of describeConfigChange(sorted[i - 1], sorted[i])) {
-          changes.push({ at: sorted[i].from, kind: "hardware", text });
-        }
-      }
-      const state = {};
-      for (const ch of [...cfg.qos_changes].sort((a, b) => (a.time < b.time ? -1 : 1))) {
-        const before = state[ch.qos] ? { ...state[ch.qos] } : undefined;
-        if (ch.action === "remove") delete state[ch.qos];
-        else state[ch.qos] = { ...(state[ch.qos] || {}), ...ch.set };
-        if (!inRange(ch.time)) continue;
-        const text = describeQosChange(ch, before);
-        if (text) changes.push({ at: ch.time, kind: "policy", text });
-      }
-      outages = majorOutages(cfg, pools, avail).filter((o) => inRange(o.at));
-      changes.push(...outages);
-    }
-    changes.sort((a, b) => (a.at < b.at ? 1 : -1));
+    // What changed in the range, newest first (the charts mark the same events).
+    const events = cfg ? clusterEvents(cfg, pools, avail, start, end) : [];
+    const outages = events.filter((e) => e.kind === "outage" || e.kind === "maint");
+    const changes = [...events].reverse();
+    // The busy charts' categories (days, or weeks on long ranges), for their event markers.
+    const chartKeys = (cpuSeries.length > 120 ? weekly(cpuSeries) : cpuSeries).map((r) => r.day);
 
     // Users.
     const recordsStart = dayStr(data.totals.records_start);
@@ -531,7 +343,7 @@ export default function OverviewDashboard({ cluster, startDate, endDate, node, g
 
     return {
       cfg, through, start, end, cpuSeries, gpuSeries, sizeNow, sizeThen, sizePoints, sizeTicks, nowMs,
-      lostShare, outageRecordsStart, outages, changes, users, qosRows, recordsStart, warmUpEnd,
+      lostShare, outageRecordsStart, outages, changes, events, chartKeys, users, qosRows, recordsStart, warmUpEnd,
       cpuBusy: sum(cpuSeries, "inUse") / (sum(cpuSeries, "available") || 1),
       memBusy: sum(cpuSeries, "memInUse") / (sum(cpuSeries, "memAvail") || 1),
       gpuBusy: sum(gpuSeries, "inUse") / (sum(gpuSeries, "available") || 1),
@@ -553,6 +365,9 @@ export default function OverviewDashboard({ cluster, startDate, endDate, node, g
   if (!view) return null;
 
   const v = view;
+  // Markers for the kinds of event the reader has chosen to show; numbered after filtering.
+  const markers = markersFor(shownEvents(v.events, show), v.chartKeys);
+  const markerOf = new Map(markers.flatMap((m) => m.events.map((e) => [e, m])));
   const pct = (x) => `${Math.round(100 * x)}%`;
   const delta = (now, then, fmt = fmtCount) => {
     if (now == null || then == null || now === then) return null;
@@ -669,12 +484,13 @@ export default function OverviewDashboard({ cluster, startDate, endDate, node, g
           )}
         </Card>
 
-        <Card title="What changed" subtitle="In the date range, newest first: nodes, QOS limits, and outages or maintenance that took out at least half a pool for 30 minutes or more.">
+        <Card title="What changed" subtitle="In the date range, newest first: nodes, QOS limits, and outages or maintenance that took out at least half a pool for 30 minutes or more. Numbers match the markers on the busy charts.">
           {v.changes.length ? (
             <>
               <ol className="text-sm divide-y divide-black-10 lg:max-h-[17rem] overflow-y-auto pr-1">
                 {v.changes.map((c, i) => (
-                  <li key={`${c.at}-${i}`} className="py-1.5 grid grid-cols-[5.5rem_1fr] gap-2">
+                  <li key={`${c.at}-${i}`} className="py-1.5 grid grid-cols-[1rem_5.5rem_1fr] gap-2 items-baseline">
+                    <span>{markerOf.get(c) && <MarkerBadge n={markerOf.get(c).n} down={markerOf.get(c).down} />}</span>
                     <span className="text-cool-grey tabular-nums">{fmtDate(c.at, longRange)}</span>
                     <span>
                       <span className="text-xs uppercase tracking-wide text-cool-grey mr-1">
@@ -700,6 +516,7 @@ export default function OverviewDashboard({ cluster, startDate, endDate, node, g
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card
           title={`How busy: ${pools[0].label}`}
+          action={<MarkerToggle events={v.events} show={show} onShow={setShow} />}
           subtitle={`CPUs held by running jobs, against the CPUs that were up.${busyPeak ? ` Busiest day ${fmtDate(busyPeak.at)}: ${pct(busyPeak.value)}.` : ""}`}
         >
           <BusyChart
@@ -707,11 +524,13 @@ export default function OverviewDashboard({ cluster, startDate, endDate, node, g
             unit="CPUs"
             color={BLUE}
             secondLabel={(r) => `Memory: ${fmtPct(r.memInUse, r.memAvail)} of available in use`}
+            markers={markers}
             summary={`CPU nodes: ${pct(v.cpuBusy)} of available CPUs in use on average.${busyPeak ? ` Peak ${pct(busyPeak.value)} on ${fmtDate(busyPeak.at)}.` : ""}`}
           />
         </Card>
         <Card
           title={`How busy: ${pools[1].label}`}
+          action={<MarkerToggle events={v.events} show={show} onShow={setShow} />}
           subtitle={`GPUs held by running jobs, against the GPUs that were up.${gpuPeak ? ` Busiest day ${fmtDate(gpuPeak.at)}: ${pct(gpuPeak.value)}.` : ""}`}
         >
           <BusyChart
@@ -719,6 +538,7 @@ export default function OverviewDashboard({ cluster, startDate, endDate, node, g
             unit="GPUs"
             color={TEAL}
             secondLabel={(r) => `CPUs on GPU nodes: ${fmtPct(r.cpuInUse, r.cpuAvail)} in use`}
+            markers={markers}
             summary={`GPU nodes: ${pct(v.gpuBusy)} of available GPUs in use on average.${gpuPeak ? ` Peak ${pct(gpuPeak.value)} on ${fmtDate(gpuPeak.at)}.` : ""}`}
           />
         </Card>

@@ -10,10 +10,14 @@ export function StatTile({ label, value, sub }) {
   );
 }
 
-export function Card({ title, subtitle, children, className = "" }) {
+/** A panel with a title, an optional subtitle, and optional controls (`action`) at its top right. */
+export function Card({ title, subtitle, action, children, className = "" }) {
   return (
     <div className={`bg-white rounded-lg shadow border border-black-20 p-4 ${className}`}>
-      <h3 className="font-semibold text-black-su">{title}</h3>
+      <div className="flex items-start justify-between gap-3">
+        <h3 className="font-semibold text-black-su min-w-0">{title}</h3>
+        {action && <div className="shrink-0">{action}</div>}
+      </div>
       {subtitle && <p className="text-xs text-cool-grey mt-0.5 mb-2 leading-snug">{subtitle}</p>}
       {children}
     </div>

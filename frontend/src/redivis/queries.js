@@ -1627,7 +1627,9 @@ export async function getCrankiness(cluster, start, end) {
     runQuery(cluster, sql.hogs, `${key}_hogs`),
     runQuery(cluster, sql.asOf, `${key}_asof`),
   ]);
-  return { users, daily, hogs, asOf: asOf[0]?.last_hour ?? null, capacity };
+  // The config itself too, for the tab's event markers (cached, so this costs nothing extra).
+  const config = capacity.source === "config" ? (await getClusterConfig(cluster))?.config ?? null : null;
+  return { users, daily, hogs, asOf: asOf[0]?.last_hour ?? null, capacity, config };
 }
 
 /**

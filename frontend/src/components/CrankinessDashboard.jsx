@@ -17,6 +17,22 @@ import {
   Cell,
 } from "recharts";
 import ChartFigure, { fmtCount, topList, sumOf } from "./ChartFigure";
+import { clusterEvents } from "../lib/clusterEvents";
+import { markersFor, markerLines, markerMargin, MarkerToggle, MarkerList, useMarkerShow, shownEvents } from "./EventMarkers";
+
+/** `YYYY-MM-DD` for a day value from a query (a Date at UTC midnight, or a string). */
+const dayKey = (v) => (v instanceof Date ? v.toISOString().slice(0, 10) : String(v).slice(0, 10));
+const addDay = (d) => {
+  const t = new Date(`${d}T00:00:00Z`);
+  t.setUTCDate(t.getUTCDate() + 1);
+  return t.toISOString().slice(0, 10);
+};
+/** An event's zoneless local time as "Dec 3, 07:00". */
+const fmtEventTime = (t) => {
+  const s = String(t).replace(" ", "T");
+  const d = new Date(`${s.slice(0, 19)}${s.length === 10 ? "T00:00:00" : ""}Z`);
+  return `${d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}, ${s.slice(11, 16) || "00:00"}`;
+};
 
 /**
  * How each user-hour of waiting is classified (see `crankinessCtes` in `redivis/queries.js`).
@@ -249,6 +265,7 @@ function SortableTable({ columns, rows, initialSort, limit }) {
 export default function CrankinessDashboard({ cluster, startDate, endDate, node, group }) {
   const k = cluster.crankiness;
   const [waitHours, setWaitHours] = useState(k?.thresholds.waitHours ?? 24);
+  const [show, setShow] = useMarkerShow();
 
   const { data, loading, error } = useRedivisQuery(
     () => getCrankiness(cluster, startDate, endDate),
@@ -330,12 +347,17 @@ export default function CrankinessDashboard({ cluster, startDate, endDate, node,
     for (const r of data.daily) {
       const key = periodSortKey(r.day);
       if (!dayMap.has(key)) {
-        dayMap.set(key, { key, day: r.day, ...Object.fromEntries(STATES.map((s) => [s.key, 0])) });
+        dayMap.set(key, { key, day: r.day, dk: dayKey(r.day), ...Object.fromEntries(STATES.map((s) => [s.key, 0])) });
       }
       const state = r.state === "notfull" || r.state === "nodes" ? "system" : r.state;
       if (state in dayMap.get(key)) dayMap.get(key)[state] += num(r.user_hours);
     }
     const daily = [...dayMap.values()].sort((a, b) => a.key.localeCompare(b.key));
+
+    // Cluster changes and downtime in the range, marked on the daily chart.
+    const events = data.config
+      ? clusterEvents(data.config, cluster.pools, data.capacity.segments, startDate, addDay(endDate))
+      : [];
 
     const activeWeeks = sumOf(weeks, (w) => w.active);
     const badWeeks = sumOf(weeks, (w) => w.bad);
@@ -345,6 +367,7 @@ export default function CrankinessDashboard({ cluster, startDate, endDate, node,
       users,
       reasons,
       daily,
+      events,
       activeWeeks,
       badWeeks,
       usersWithBad: users.filter((u) => u.bad_weeks > 0).length,
@@ -356,7 +379,7 @@ export default function CrankinessDashboard({ cluster, startDate, endDate, node,
       gaveUp: sumOf(users, (u) => u.gave_up_jobs),
       interrupted: sumOf(users, (u) => u.interrupted_jobs),
     };
-  }, [data, criteria, startDate]);
+  }, [data, criteria, startDate, endDate, cluster]);
 
   if (!k) return null;
   if (loading) {
@@ -371,6 +394,8 @@ export default function CrankinessDashboard({ cluster, startDate, endDate, node,
   }
   if (error) return <div className="text-digital-red p-4">Error: {error}</div>;
   if (!view) return null;
+  // Markers for the kinds of event the reader has chosen to show; numbered after filtering.
+  const markers = markersFor(shownEvents(view.events, show), view.daily.map((d) => d.dk));
 
   const userColumns = [
     { key: "User", label: "User" },
@@ -581,28 +606,36 @@ export default function CrankinessDashboard({ cluster, startDate, endDate, node,
 
       <Card
         title="Who was waiting, and why"
+        action={<MarkerToggle events={view.events} show={show} onShow={setShow} />}
         subtitle="User-hours of waiting per day, sampled at the top of each hour. A user waiting for several reasons at once is counted under the worst one."
       >
         <ChartFigure
           summary={`Over the range, waiting user-hours: ${STATES.map((s) => `${s.label.toLowerCase()} ${fmtCount(sumOf(view.daily, (d) => d[s.key]))}`).join(", ")}.`}
         >
           <ResponsiveContainer width="100%" height={260}>
-            <AreaChart data={view.daily} margin={{ top: 8, right: 8, bottom: 4, left: 0 }}>
+            <AreaChart data={view.daily} margin={{ top: markerMargin(markers), right: 8, bottom: 4, left: 0 }}>
               <CartesianGrid vertical={false} stroke="#EBEAEA" />
               <XAxis
-                dataKey="day"
+                dataKey="dk"
                 tick={AXIS}
                 tickLine={false}
                 axisLine={{ stroke: "#B5B4AE" }}
                 tickFormatter={(d) => formatPeriod(d, "day")}
                 minTickGap={24}
               />
-              <YAxis tick={AXIS} tickLine={false} axisLine={false} width={44} tickFormatter={(v) => fmtCount(v)} />
+              <YAxis
+                tick={AXIS}
+                tickLine={false}
+                axisLine={false}
+                width={60}
+                tickFormatter={(v) => fmtCount(v)}
+                label={{ value: "User-hours waiting per day", angle: -90, position: "insideLeft", offset: 4, style: { ...AXIS, textAnchor: "middle" } }}
+              />
               <Tooltip content={<DailyTooltip />} cursor={{ stroke: "#82817F", strokeWidth: 1 }} />
               {STATES.map((s) => (
                 <Area
                   key={s.key}
-                  type="monotone"
+                  type="step"
                   dataKey={s.key}
                   name={s.label}
                   stackId="w"
@@ -613,9 +646,11 @@ export default function CrankinessDashboard({ cluster, startDate, endDate, node,
                   isAnimationActive={false}
                 />
               ))}
+              {markerLines(markers)}
             </AreaChart>
           </ResponsiveContainer>
         </ChartFigure>
+        <MarkerList markers={markers} fmt={fmtEventTime} />
         {/* The legend: swatch, name and definition. Recharts' own legend takes its swatch from the
             white separating stroke, so it is not used. */}
         <dl className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1 text-xs text-cool-grey">
