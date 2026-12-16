@@ -14,6 +14,8 @@ import UtilizationDashboard from "../src/components/UtilizationDashboard.jsx";
 import UserDashboard from "../src/components/UserDashboard.jsx";
 import GroupDashboard from "../src/components/GroupDashboard.jsx";
 import AgentsDashboard from "../src/components/AgentsDashboard.jsx";
+import CrankinessDashboard from "../src/components/CrankinessDashboard.jsx";
+import OverviewDashboard from "../src/components/OverviewDashboard.jsx";
 import { requested } from "./mock-query.js";
 
 const TABS = [
@@ -24,6 +26,8 @@ const TABS = [
   { name: "Users", Tab: UserDashboard },
   { name: "Groups", Tab: GroupDashboard, feature: "groups" },
   { name: "Agents", Tab: AgentsDashboard, feature: "agentDetection" },
+  { name: "Crankiness", Tab: CrankinessDashboard, feature: "crankiness" },
+  { name: "Overview", Tab: OverviewDashboard, feature: "overview" },
 ];
 
 export function run() {

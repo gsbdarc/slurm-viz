@@ -1,5 +1,6 @@
 import * as redivis from "redivis";
 import { ec2CostSqlExpr } from "../lib/ec2";
+import { capacitySegments, fallbackSegments } from "../lib/capacity";
 
 const CACHE_TTL = 300_000;
 
@@ -194,11 +195,10 @@ export function defaultDateRange() {
 /**
  * Requested memory -> GB.
  *
- * Two dialects. sacct writes a unit suffix and, on older versions, a per-CPU (`4Gc`) or per-node
- * (`64Gn`) scope marker: the scope letter has to be stripped before the unit is read, and `c` means
- * the value is per-CPU and must be multiplied by NCPUS to get the job's total request. A bare number
- * there is a raw byte count. squeue's `%m` is a plain size (`24G`, `6000M`) with no scope marker,
- * and a bare number means megabytes.
+ * sacct writes a unit suffix and, on older versions, a per-CPU (`4Gc`) or per-node (`64Gn`) scope
+ * marker: the scope letter has to be stripped before the unit is read, and `c` means the value is
+ * per-CPU and must be multiplied by NCPUS to get the job's total request. A bare number is a raw
+ * byte count.
  */
 function reqMemGbSql(cluster) {
   const c = cols(cluster);
@@ -208,12 +208,8 @@ function reqMemGbSql(cluster) {
   const unit = `UPPER(IFNULL(REGEXP_EXTRACT(${c.reqMem}, r'^\\s*[0-9]*\\.?[0-9]+\\s*([KMGTkmgt])'), ''))`;
   const perCpu = `REGEXP_CONTAINS(${c.reqMem}, r'[cC]\\s*$')`;
 
-  const sacct = cluster.memory?.kind === "sacctReqMem";
-  // No unit: sacct means bytes, squeue means megabytes.
-  const bare = sacct ? "1 / (1024 * 1024 * 1024)" : "1 / 1024";
-  const scope = sacct
-    ? `* CASE WHEN ${perCpu} THEN GREATEST(IFNULL(${c.ncpus}, 1), 1) ELSE 1 END`
-    : "";
+  const bare = "1 / (1024 * 1024 * 1024)";
+  const scope = `* CASE WHEN ${perCpu} THEN GREATEST(IFNULL(${c.ncpus}, 1), 1) ELSE 1 END`;
 
   return `(
     CASE
@@ -594,9 +590,7 @@ function gpuMemPerGpuBytesSql(cluster) {
 
 function waitCondSql(cluster) {
   const c = cols(cluster);
-  const parts = [`${c.start} IS NOT NULL`, `${c.start} > ${c.submit}`];
-  if (cluster.waitTimeExtraSql) parts.push(cluster.waitTimeExtraSql);
-  return parts.join(" AND ");
+  return `${c.start} IS NOT NULL AND ${c.start} > ${c.submit}`;
 }
 
 function waitSecondsSql(cluster) {
@@ -1014,50 +1008,6 @@ export async function getGroupSummaries(cluster, start, end, filters = {}) {
   );
 }
 
-/**
- * How much of the record the sampler actually caught.
- *
- * Only meaningful where the source is periodic snapshots of a live queue: a job that is submitted,
- * runs and finishes between two samples leaves no trace at all, so the visible population is biased
- * toward jobs that waited or ran long enough to be caught. These two figures put a number on that.
- *
- * Runs against the **raw** table rather than the dedup CTE, because the snapshot count per job is
- * exactly what dedup collapses away. That is sound because every condition `buildWhere` emits names
- * a physical column, and `MAX(elapsed)` over the dedup keys equals the deduped row's elapsed —
- * verified across all 165,906 Sherlock jobs. Reusing `dedup.partition` for both the projection and
- * the grouping makes `jobs` equal the deduped job count by construction.
- */
-export async function getSamplingStats(cluster, start, end, filters = {}) {
-  if (!cluster.sampling) return null;
-
-  const where = await buildWhere(cluster, start, end, filters);
-  const key = ck(cluster, "sampling", start, end, filterKey(filters));
-
-  const rows = await runQuery(
-    cluster,
-    `WITH per_job AS (
-       SELECT ${cluster.dedup.partition},
-              COUNT(*) AS snaps,
-              MAX(${cluster.elapsedSecondsSql}) AS max_elapsed
-       FROM \`${cluster.table}\`
-       WHERE ${where}
-       GROUP BY ${cluster.dedup.partition}
-     )
-     SELECT COUNT(*) AS jobs,
-            COUNTIF(max_elapsed = 0) AS never_ran,
-            COUNTIF(snaps = 1) AS single_snapshot
-     FROM per_job`,
-    key,
-  );
-
-  const r = rows[0] || {};
-  return {
-    jobs: r.jobs || 0,
-    never_ran: r.never_ran || 0,
-    single_snapshot: r.single_snapshot || 0,
-  };
-}
-
 export async function getWaitTimes(cluster, start, end, filters = {}) {
   const c = cols(cluster);
   const where = await buildWhere(cluster, start, end, filters, [waitCondSql(cluster)]);
@@ -1331,4 +1281,464 @@ export async function getUtilization(cluster, start, end, filters = {}) {
   ]);
 
   return { summary: summaryRows[0] || {}, histogram };
+}
+
+// ---------------------------------------------------------------------------
+// Crankiness: bad experiences per user, with waiting judged against fair share
+// ---------------------------------------------------------------------------
+
+/** `cpu=`, `mem=` (as MB) and GPU count out of a TRES string such as `cpu=8,mem=64G,gres/gpu=1`. */
+function tresSql(col) {
+  const memNum = `SAFE_CAST(REGEXP_EXTRACT(${col}, r'(?:^|,)mem=([0-9.]+)') AS FLOAT64)`;
+  const memUnit = `REGEXP_EXTRACT(${col}, r'(?:^|,)mem=[0-9.]+([KMGT]?)')`;
+  return {
+    cpu: `IFNULL(SAFE_CAST(REGEXP_EXTRACT(${col}, r'(?:^|,)cpu=([0-9]+)') AS FLOAT64), 0)`,
+    memMB: `IFNULL(${memNum} * CASE ${memUnit} WHEN 'K' THEN 1 / 1024 WHEN 'G' THEN 1024
+                                     WHEN 'T' THEN 1024 * 1024 ELSE 1 END, 0)`,
+    gpu: `IFNULL(SAFE_CAST(REGEXP_EXTRACT(${col}, r'gres/gpu[^=,]*=([0-9]+)') AS FLOAT64), 0)`,
+  };
+}
+
+/** First and last top-of-hour instants in [from, to): the hourly samples an interval covers. */
+function hourlyInstantsSql(from, to) {
+  const first = `DATETIME_ADD(DATETIME_TRUNC(DATETIME_SUB(${from}, INTERVAL 1 MICROSECOND), HOUR), INTERVAL 1 HOUR)`;
+  const last = `DATETIME_TRUNC(DATETIME_SUB(${to}, INTERVAL 1 MICROSECOND), HOUR)`;
+  // BigQuery has no GENERATE_DATETIME_ARRAY. The dump's DATETIMEs are zoneless, and TIMESTAMP()
+  // reads them as UTC, so the round trip is exact; samples are TIMESTAMPs from here on.
+  return `GENERATE_TIMESTAMP_ARRAY(TIMESTAMP(${first}), TIMESTAMP(${last}), INTERVAL 1 HOUR)`;
+}
+
+/**
+ * The shared CTEs behind every Crankiness query. Ends with `uh`: one row per (hour, user) that
+ * had work running or eligible to run, with `state` saying how that user's waiting is classified:
+ *
+ *   starved   the pool was contended, the user held less than their fair share, and at least one
+ *             of their waiting jobs would have fit inside it. Someone else had their slice.
+ *   notfull   waiting, but no resource in the pool was fully claimed: fragmentation (a job too big
+ *             for any node's free space) or nodes held idle for a large job's planned start.
+ *   nodes     every waiting job was blocked on unavailable nodes (outage, drain, reservation).
+ *   selfq     the pool was contended and the user already held at least their fair share: waiting
+ *             behind their own work. Not pain.
+ *   cap       every waiting job was at a per-user or per-QOS limit. Policy, not contention.
+ *   NULL      running, not waiting.
+ *
+ * Time is sampled at the top of each hour, so each sample stands for one user-hour. A wait shorter
+ * than an hour is caught with probability (wait / 1 h), which keeps totals unbiased.
+ *
+ * Fair share is max-min ("water-filling") over dominant shares: sort users by demand, and give
+ * each min(demand, level), where the level is set so the shares sum to the pool. Counting a
+ * user's demand on their dominant resource alone makes the level conservative — it assumes their
+ * other resources are as scarce as their scarcest — so "starved" errs toward undercounting.
+ *
+ * `fair` is NULL when total demand fits in the pool, i.e. nobody could be starved by anybody.
+ */
+/**
+ * `segments` (from `lib/capacity.js`) as a CTE body: one row per pool and stretch of time with
+ * constant capacity, `[c_from, c_to)`. The times become TIMESTAMPs read as UTC, matching the hourly
+ * samples (see `hourlyInstantsSql`).
+ */
+function capacitySql(segments) {
+  const ts = (t) => `TIMESTAMP ${sqlString(t.replace("T", " "))}`;
+  const rows = segments.map((s, i) =>
+    i === 0
+      ? `STRUCT(${sqlString(s.pool)} AS c_pool, ${ts(s.from)} AS c_from, ${ts(s.to)} AS c_to, ` +
+        `${Number(s.cpus)} AS cap_cpu, ${Number(s.memMB)} AS cap_mem, ${Number(s.gpus)} AS cap_gpu)`
+      : `(${sqlString(s.pool)}, ${ts(s.from)}, ${ts(s.to)}, ${Number(s.cpus)}, ${Number(s.memMB)}, ${Number(s.gpus)})`,
+  );
+  return `SELECT * FROM UNNEST([\n           ${rows.join(",\n           ")}\n         ])`;
+}
+
+function crankinessCtes(cluster, start, end, segments) {
+  const k = cluster.crankiness;
+  const c = cols(cluster);
+  const alloc = tresSql("`AllocTRES`");
+  const req = tresSql("`ReqTRES`");
+  const r0 = `DATETIME ${sqlString(`${start} 00:00:00`)}`;
+  const r1End = `DATETIME ${sqlString(`${addDays(end, 1)} 00:00:00`)}`;
+  const notWaiting = k.notWaitingReasons.map(sqlString).join(", ");
+  // A pool with every node down has zero capacity; shares are 0 there, and `classified` calls
+  // anyone waiting in it stuck on the system.
+  const dom = (cpu, mem, gpu) =>
+    `IF(cap_cpu > 0, GREATEST(${cpu} / cap_cpu, ${mem} / cap_mem, IF(cap_gpu > 0, ${gpu} / cap_gpu, 0)), 0)`;
+
+  return `${plainCte(cluster)},
+     -- Data is complete through the end of the newest snapshot's day; never sample past it.
+     params AS (
+       SELECT ${r0} AS r0,
+              LEAST(${r1End}, (SELECT DATETIME_ADD(DATETIME(MAX(\`SnapshotDate\`)), INTERVAL 1 DAY)
+                               FROM \`${cluster.table}\`)) AS r1
+     ),
+     capacity AS (
+         ${capacitySql(segments)}
+     ),
+     j AS (
+       SELECT
+           ${c.user} AS u,
+           IF(${c.partition} = ${sqlString(cluster.gpuPartition)}
+              OR (STRPOS(${c.partition}, ',') > 0 AND ${req.gpu} > 0), 'gpu', 'cpu') AS pool,
+           ${c.start} AS st,
+           \`Eligible\` AS el,
+           -- A job with no end was still running or waiting at its last snapshot.
+           IFNULL(${c.end}, LEAST(DATETIME_ADD(DATETIME(\`SnapshotDate\`), INTERVAL 1 DAY), p.r1)) AS fin,
+           CASE
+               WHEN REGEXP_CONTAINS(IFNULL(\`Reason\`, ''), ${sqlRegex(k.capReasons)}) THEN 'cap'
+               WHEN REGEXP_CONTAINS(IFNULL(\`Reason\`, ''), ${sqlRegex(k.nodeReasons)}) THEN 'nodes'
+               ELSE 'contention'
+           END AS why,
+           ${c.start} IS NULL
+               AND (IFNULL(\`Restarts\`, 0) > 0 OR IFNULL(\`Reason\`, '') IN (${notWaiting})) AS never_waiting,
+           ${alloc.cpu} AS a_cpu, ${alloc.memMB} AS a_mem, ${alloc.gpu} AS a_gpu,
+           ${req.cpu} AS q_cpu, ${req.memMB} AS q_mem, ${req.gpu} AS q_gpu
+       FROM jobs, params p
+     ),
+     run AS (
+       SELECT h, pool, u, SUM(a_cpu) AS cpu, SUM(a_mem) AS mem, SUM(a_gpu) AS gpu
+       FROM j, params p,
+            UNNEST(${hourlyInstantsSql("GREATEST(st, p.r0)", "LEAST(fin, p.r1)")}) AS h
+       WHERE st IS NOT NULL AND st < p.r1 AND fin > p.r0
+       GROUP BY h, pool, u
+     ),
+     pend AS (
+       SELECT h, j.pool, u,
+              SUM(IF(why = 'contention', q_cpu, 0)) AS cpu,
+              SUM(IF(why = 'contention', q_mem, 0)) AS mem,
+              SUM(IF(why = 'contention', q_gpu, 0)) AS gpu,
+              MIN(IF(why = 'contention', ${dom("q_cpu", "q_mem", "q_gpu")}, NULL)) AS min_job_dom,
+              LOGICAL_OR(why = 'contention') AS has_cont,
+              LOGICAL_OR(why = 'nodes') AS has_nodes,
+              LOGICAL_OR(why = 'cap') AS has_cap
+       FROM j, params p,
+            UNNEST(${hourlyInstantsSql(
+              "GREATEST(el, p.r0)",
+              `LEAST(IFNULL(st, LEAST(fin, DATETIME_ADD(el, INTERVAL ${Number(k.maxPendingDays)} DAY))), p.r1)`,
+            )}) AS h,
+            capacity
+       WHERE NOT never_waiting AND el IS NOT NULL AND el < p.r1 AND IFNULL(st, fin) > p.r0
+         AND c_pool = j.pool AND h >= c_from AND h < c_to
+       GROUP BY h, j.pool, u
+     ),
+     upool AS (
+       SELECT h, pool, u,
+              ${dom("IFNULL(run.cpu, 0)", "IFNULL(run.mem, 0)", "IFNULL(run.gpu, 0)")} AS held,
+              ${dom(
+                "IFNULL(run.cpu, 0) + IFNULL(pend.cpu, 0)",
+                "IFNULL(run.mem, 0) + IFNULL(pend.mem, 0)",
+                "IFNULL(run.gpu, 0) + IFNULL(pend.gpu, 0)",
+              )} AS dem,
+              pend.min_job_dom,
+              IFNULL(pend.has_cont, FALSE) AS has_cont,
+              IFNULL(pend.has_nodes, FALSE) AS has_nodes,
+              IFNULL(pend.has_cap, FALSE) AS has_cap,
+              cap_cpu = 0 AS pool_down
+       FROM run FULL OUTER JOIN pend USING (h, pool, u)
+            JOIN capacity ON c_pool = pool AND h >= c_from AND h < c_to
+     ),
+     wf AS (
+       SELECT *,
+              COUNT(*) OVER (PARTITION BY h, pool) AS n,
+              ROW_NUMBER() OVER (PARTITION BY h, pool ORDER BY dem, u) AS k,
+              IFNULL(SUM(dem) OVER (PARTITION BY h, pool ORDER BY dem, u
+                                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS cum_before
+       FROM upool
+     ),
+     lvl AS (
+       SELECT h, pool,
+              ARRAY_AGG(IF(dem >= (1 - cum_before) / (n - k + 1), (1 - cum_before) / (n - k + 1), NULL)
+                        IGNORE NULLS ORDER BY k LIMIT 1)[SAFE_OFFSET(0)] AS fair
+       FROM wf GROUP BY h, pool
+     ),
+     classified AS (
+       SELECT upool.*, lvl.fair,
+              CASE
+                  WHEN pool_down AND (has_cont OR has_nodes) THEN 'nodes'
+                  WHEN has_cont AND lvl.fair IS NULL THEN 'notfull'
+                  WHEN has_cont AND held + min_job_dom <= lvl.fair + 1e-9 THEN 'starved'
+                  WHEN has_cont THEN 'selfq'
+                  WHEN has_nodes THEN 'nodes'
+                  WHEN has_cap THEN 'cap'
+              END AS state
+       FROM upool JOIN lvl USING (h, pool)
+     ),
+     -- One row per (hour, user): a user waiting in both pools takes the worse of the two.
+     uh AS (
+       SELECT h, u,
+              ARRAY_AGG(state IGNORE NULLS ORDER BY CASE state WHEN 'starved' THEN 1
+                  WHEN 'notfull' THEN 2 WHEN 'nodes' THEN 3 WHEN 'selfq' THEN 4 ELSE 5 END
+                  LIMIT 1)[SAFE_OFFSET(0)] AS state
+       FROM classified GROUP BY h, u
+     )`;
+}
+
+/**
+ * Per-job pains, per user-week: out-of-memory failures after real runtime, jobs their owner
+ * cancelled after a long wait without ever starting, and jobs the system interrupted.
+ *
+ * "Gave up" requires the canceller to be the owner (`CANCELLED by <user>`), the job to have never
+ * started, and a reason that is not a hold or dependency: cancelling a job whose upstream failed is
+ * housekeeping, not giving up.
+ */
+function crankinessJobPainsSql(cluster, start, end) {
+  const k = cluster.crankiness;
+  const c = cols(cluster);
+  const t = k.thresholds;
+  const notWaiting = k.notWaitingReasons.map(sqlString).join(", ");
+  const interrupted = k.interruptedStates.map(sqlString).join(", ");
+  const state = `REGEXP_EXTRACT(${c.state}, r'^\\S+')`;
+  return `SELECT DATE_TRUNC(DATE(${c.end}), WEEK) AS week, ${c.user} AS u,
+           COUNTIF(${state} = 'OUT_OF_MEMORY' AND ${c.elapsed} >= ${Number(t.oomMinSeconds)}) AS oom_jobs,
+           SUM(IF(${state} = 'OUT_OF_MEMORY' AND ${c.elapsed} >= ${Number(t.oomMinSeconds)},
+                  ${c.ncpus} * ${c.elapsed} / 3600, 0)) AS oom_core_hours,
+           COUNTIF(${state} = 'CANCELLED' AND ${c.start} IS NULL
+                   AND REGEXP_EXTRACT(${c.state}, r'^CANCELLED by (\\S+)') = ${c.user}
+                   AND IFNULL(\`Restarts\`, 0) = 0
+                   AND IFNULL(\`Reason\`, '') NOT IN (${notWaiting})
+                   AND DATETIME_DIFF(${c.end}, \`Eligible\`, MINUTE) >= ${Number(t.gaveUpMinMinutes)}) AS gave_up_jobs,
+           COUNTIF(${state} IN (${interrupted})) AS interrupted_jobs
+       FROM jobs
+       WHERE ${c.end} >= DATETIME ${sqlString(`${start} 00:00:00`)}
+         AND ${c.end} < DATETIME ${sqlString(`${addDays(end, 1)} 00:00:00`)}
+       GROUP BY week, u`;
+}
+
+function crankinessQueries(cluster, start, end, segments) {
+  const ctes = crankinessCtes(cluster, start, end, segments);
+  const c = cols(cluster);
+  return {
+    users: `WITH ${ctes},
+       waits AS (
+         SELECT DATE_TRUNC(DATE(h), WEEK) AS week, u,
+                COUNTIF(state = 'starved') AS starved_hours,
+                COUNTIF(state IN ('notfull', 'nodes')) AS system_wait_hours,
+                COUNTIF(state = 'selfq') AS selfq_hours,
+                COUNTIF(state = 'cap') AS cap_hours
+         FROM uh GROUP BY week, u
+       ),
+       pains AS (${crankinessJobPainsSql(cluster, start, end)}),
+       -- Active: submitted, running or eligible to run during the week.
+       active AS (
+         SELECT DISTINCT DATE_TRUNC(DATE(h), WEEK) AS week, u FROM uh
+         UNION DISTINCT
+         SELECT DATE_TRUNC(DATE(${c.submit}), WEEK), ${c.user} FROM jobs
+         WHERE ${dateClause(cluster, start, end)}
+       )
+       SELECT week, u AS User,
+              IFNULL(starved_hours, 0) AS starved_hours,
+              IFNULL(system_wait_hours, 0) AS system_wait_hours,
+              IFNULL(selfq_hours, 0) AS selfq_hours,
+              IFNULL(cap_hours, 0) AS cap_hours,
+              IFNULL(oom_jobs, 0) AS oom_jobs,
+              IFNULL(oom_core_hours, 0) AS oom_core_hours,
+              IFNULL(gave_up_jobs, 0) AS gave_up_jobs,
+              IFNULL(interrupted_jobs, 0) AS interrupted_jobs
+       FROM active LEFT JOIN waits USING (week, u) LEFT JOIN pains USING (week, u)
+       WHERE week >= DATE_TRUNC(DATE ${sqlString(start)}, WEEK)
+       ORDER BY week, User`,
+    daily: `WITH ${ctes}
+       SELECT DATE(h) AS day, state, COUNT(*) AS user_hours, COUNT(DISTINCT u) AS users
+       FROM uh WHERE state IS NOT NULL
+       GROUP BY day, state ORDER BY day, state`,
+    hogs: `WITH ${ctes},
+       starving AS (
+         SELECT h, pool, COUNTIF(state = 'starved') AS n_starved FROM classified
+         GROUP BY h, pool HAVING n_starved > 0
+       )
+       SELECT u AS User, pool,
+              COUNT(*) AS hours_over,
+              AVG(held) AS avg_held_share,
+              AVG(fair) AS avg_fair_share,
+              AVG(n_starved) AS avg_starved_users
+       FROM classified JOIN starving USING (h, pool)
+       WHERE held > fair
+       GROUP BY User, pool
+       ORDER BY hours_over DESC
+       LIMIT 25`,
+    asOf: `SELECT DATETIME_SUB(LEAST(DATETIME ${sqlString(`${addDays(end, 1)} 00:00:00`)},
+                  DATETIME_ADD(DATETIME(MAX(\`SnapshotDate\`)), INTERVAL 1 DAY)), INTERVAL 1 HOUR) AS last_hour
+       FROM \`${cluster.table}\``,
+  };
+}
+
+const configCache = new Map();
+
+/**
+ * The newest cluster-config JSON in the cluster's `clusterConfig.table`, as `{ config, file }`, or
+ * null when the cluster has none or it can't be read (table not created yet, no access). The table
+ * gains a file only when the config changed, named with the time it was published, so the newest
+ * name is current; every file holds the full history. Cached like query results, null included.
+ */
+export async function getClusterConfig(cluster) {
+  if (!cluster.clusterConfig) return null;
+  const hit = configCache.get(cluster.id);
+  if (hit && Date.now() - hit.fetchedAt < CACHE_TTL) return hit.result;
+  let result = null;
+  try {
+    const files = await datasetFor(cluster).table(cluster.clusterConfig.table).listFiles();
+    const latest = [...files].sort((a, b) => (a.path < b.path ? -1 : 1)).at(-1);
+    if (latest) {
+      const config = JSON.parse(await latest.read({ asText: true }));
+      if (config.schema === "slurm-cluster-config/1") result = { config, file: latest.path };
+      else console.warn(`${latest.path}: unknown schema ${config.schema}; using fallback capacity`);
+    }
+  } catch (err) {
+    console.warn(`Cluster config for ${cluster.id} unavailable; using fallback capacity.`, err);
+  }
+  configCache.set(cluster.id, { result, fetchedAt: Date.now() });
+  return result;
+}
+
+/**
+ * Pool capacity for the Crankiness window: segments from the cluster config when it can be read,
+ * else the fixed `fallback` capacities in `clusters.js`.
+ */
+async function crankinessCapacity(cluster, start, end) {
+  const pools = cluster.pools;
+  const cfg = await getClusterConfig(cluster);
+  if (cfg) {
+    const segments = capacitySegments(cfg.config, pools, start, addDays(end, 1));
+    if (pools.every((p) => segments.some((s) => s.pool === p.id))) {
+      return { source: "config", file: cfg.file, segments };
+    }
+  }
+  return { source: "fallback", file: null, segments: fallbackSegments(pools) };
+}
+
+/**
+ * Crankiness, for the Crankiness tab: `{ users, daily, hogs, asOf, capacity }`, or null on a
+ * cluster without the feature.
+ *
+ *   users     one row per user-week: hours in each waiting state and the per-job pains. Whether a
+ *             week was bad is decided in the tab, so its threshold can change without a re-query.
+ *   daily     user-hours per day in each waiting state, for the stacked area chart.
+ *   hogs      users above their fair share while someone in the same pool was starved.
+ *   asOf      the last hour sampled, since data stops at the newest snapshot, not at today.
+ *   capacity  `{ source, file, segments }`: where pool capacity came from and its values over time.
+ *
+ * Node and group filters are deliberately ignored: fair share is a property of the whole pool, and
+ * judging it over a subset of jobs would make everyone look under-served.
+ */
+export async function getCrankiness(cluster, start, end) {
+  if (!cluster.features?.crankiness || !cluster.crankiness) return null;
+  const key = ck(cluster, "crankiness", start, end);
+  const capacity = await crankinessCapacity(cluster, start, end);
+  const sql = crankinessQueries(cluster, start, end, capacity.segments);
+  const [users, daily, hogs, asOf] = await Promise.all([
+    runQuery(cluster, sql.users, `${key}_users`),
+    runQuery(cluster, sql.daily, `${key}_daily`),
+    runQuery(cluster, sql.hogs, `${key}_hogs`),
+    runQuery(cluster, sql.asOf, `${key}_asof`),
+  ]);
+  // The config itself too, for the tab's event markers (cached, so this costs nothing extra).
+  const config = capacity.source === "config" ? (await getClusterConfig(cluster))?.config ?? null : null;
+  return { users, daily, hogs, asOf: asOf[0]?.last_hour ?? null, capacity, config };
+}
+
+/**
+ * The SQL behind `getCrankiness`, for checking it outside the browser. Pass a parsed cluster
+ * config to use its capacity, or nothing for the fallback.
+ */
+export function crankinessSqlForTesting(cluster, start, end, config = null) {
+  const pools = cluster.pools;
+  const segments = config ? capacitySegments(config, pools, start, addDays(end, 1)) : fallbackSegments(pools);
+  return { ...crankinessQueries(cluster, start, end, segments), segments };
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+
+/**
+ * The SQL behind the Overview tab. `unit` is the users chart's bucket (`day` / `week` / `month`,
+ * from `granularity`, so it matches the other tabs' time axes).
+ *
+ *   load    per day and pool, the average CPUs, memory (MB) and GPUs allocated: each running job's
+ *           AllocTRES weighted by the seconds of that day it ran, over 86,400. Exact, not sampled.
+ *   users   per bucket, users who submitted or ran a job, and how many of them were new: their first
+ *           job anywhere in the table falls in that bucket.
+ *   totals  the same two counts over the whole range, plus where the records start, since "new"
+ *           means nothing for the first weeks of the table.
+ */
+function overviewQueries(cluster, start, end, unit) {
+  const c = cols(cluster);
+  const alloc = tresSql("`AllocTRES`");
+  const r0 = `DATETIME ${sqlString(`${start} 00:00:00`)}`;
+  const r1End = `DATETIME ${sqlString(`${addDays(end, 1)} 00:00:00`)}`;
+  const base = `${plainCte(cluster)},
+     -- Data is complete through the end of the newest snapshot's day; never count past it.
+     params AS (
+       SELECT ${r0} AS r0,
+              LEAST(${r1End}, (SELECT DATETIME_ADD(DATETIME(MAX(\`SnapshotDate\`)), INTERVAL 1 DAY)
+                               FROM \`${cluster.table}\`)) AS r1
+     ),
+     jj AS (
+       SELECT ${c.user} AS u, ${c.submit} AS sub, ${c.start} AS st,
+              IFNULL(${c.end}, LEAST(DATETIME_ADD(DATETIME(\`SnapshotDate\`), INTERVAL 1 DAY), p.r1)) AS fin,
+              IF(${c.partition} = ${sqlString(cluster.gpuPartition)}, 'gpu', 'cpu') AS pool,
+              ${alloc.cpu} AS a_cpu, ${alloc.memMB} AS a_mem, ${alloc.gpu} AS a_gpu
+       FROM jobs, params p
+     ),
+     ran AS (
+       SELECT jj.*, GREATEST(st, p.r0) AS a, LEAST(fin, p.r1) AS b
+       FROM jj, params p
+       WHERE st IS NOT NULL AND st < p.r1 AND fin > p.r0 AND fin > st
+     )`;
+  const days = "UNNEST(GENERATE_DATE_ARRAY(DATE(a), DATE(DATETIME_SUB(b, INTERVAL 1 MICROSECOND)))) AS day";
+  const active = `active AS (
+       SELECT u, DATE(sub) AS day FROM jj, params p WHERE sub >= p.r0 AND sub < p.r1
+       UNION DISTINCT
+       SELECT u, day FROM ran, ${days}
+     ),
+     first_seen AS (SELECT u, DATE(MIN(sub)) AS first_day FROM jj GROUP BY u)`;
+  const bucket = (col) => (unit === "day" ? col : `DATE_TRUNC(${col}, ${unit.toUpperCase()})`);
+  return {
+    load: `WITH ${base}
+       SELECT day, pool,
+              SUM(a_cpu * secs) / 86400 AS cpu,
+              SUM(a_mem * secs) / 86400 AS mem_mb,
+              SUM(a_gpu * secs) / 86400 AS gpu
+       FROM (
+         SELECT pool, a_cpu, a_mem, a_gpu, day,
+                DATETIME_DIFF(LEAST(b, DATETIME_ADD(DATETIME(day), INTERVAL 1 DAY)),
+                              GREATEST(a, DATETIME(day)), SECOND) AS secs
+         FROM ran, ${days}
+       )
+       GROUP BY day, pool ORDER BY day, pool`,
+    users: `WITH ${base}, ${active}
+       SELECT ${bucket("day")} AS period,
+              COUNT(DISTINCT u) AS users,
+              COUNT(DISTINCT IF(${bucket("first_day")} = ${bucket("day")}, u, NULL)) AS new_users
+       FROM active JOIN first_seen USING (u)
+       GROUP BY period ORDER BY period`,
+    totals: `WITH ${base}, ${active}
+       SELECT COUNT(DISTINCT u) AS users,
+              COUNT(DISTINCT IF(first_day >= DATE(p.r0), u, NULL)) AS new_users,
+              (SELECT MIN(first_day) FROM first_seen) AS records_start,
+              DATE_SUB(DATE(ANY_VALUE(p.r1)), INTERVAL 1 DAY) AS through
+       FROM active JOIN first_seen USING (u), params p`,
+  };
+}
+
+/**
+ * The Overview tab: `{ unit, load, users, totals, config }`, or null on a cluster without the
+ * feature. `config` is the cluster-config JSON (`getClusterConfig`), which carries the cluster's
+ * size over time, its outages and its QOS settings; the tab works out capacity from it, so the same
+ * numbers back the size chart, the busy charts and the change list.
+ */
+export async function getOverview(cluster, start, end) {
+  if (!cluster.features?.overview) return null;
+  const [unit] = granularity(cluster, start, end);
+  const key = ck(cluster, "overview", start, end);
+  const sql = overviewQueries(cluster, start, end, unit);
+  const [load, users, totals, config] = await Promise.all([
+    runQuery(cluster, sql.load, `${key}_load`),
+    runQuery(cluster, sql.users, `${key}_users`),
+    runQuery(cluster, sql.totals, `${key}_totals`),
+    getClusterConfig(cluster),
+  ]);
+  return { unit, load, users, totals: totals[0] ?? null, config };
+}
+
+/** The SQL behind `getOverview`, for checking it outside the browser. */
+export function overviewSqlForTesting(cluster, start, end) {
+  const [unit] = granularity(cluster, start, end);
+  return overviewQueries(cluster, start, end, unit);
 }

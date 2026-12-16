@@ -7,41 +7,18 @@
  *
  * The clusters are not all the same *kind* of data, which is why `features` exists:
  *
- *   Yen              `yen_sacct_dump`       sacct    job accounting: terminal states, real runtimes
- *   Sherlock         `sherlock_sacct_dump`  sacct    the same, from 2026-10-09 (#14)
- *   Sherlock (squeue) `sherlock_squeue_dump` squeue  hourly snapshots of the live queue: neither of
- *                                                    those. Kept only while the two run side by side.
+ *   Yen       `yen_sacct_dump`       sacct   job accounting: terminal states, real runtimes
+ *   Sherlock  `sherlock_sacct_dump`  sacct   the same, from 2026-10-09 (#14); GSB's slice of a
+ *                                            shared cluster, so whole-cluster views are off
  *
- * A squeue snapshot can only ever see a job while it is still queued or running, so Sherlock's
- * runtimes are lower bounds and its jobs are never observed in a terminal state. Rather than let
- * those numbers masquerade as the Yen's, Sherlock switches off the features that would silently
- * misreport and shows `caveat` as a standing banner.
- *
- * The Sherlock column names and formats below were confirmed against the live table on 2026-08-11
- * (859,296 rows, submits from 2025-06-02 to 2026-08-10); see the notes on each field.
+ * The squeue-snapshot Sherlock view (`sherlock_squeue_dump`) was removed on 2026-12-15 once the
+ * sacct view had replaced it. The table and its collector are untouched.
  */
 
-/** `%M`-style Slurm durations: `MM:SS`, `HH:MM:SS`, or `D-HH:MM:SS`. */
-function slurmDurationToSeconds(col) {
-  return `(IFNULL(SAFE_CAST(REGEXP_EXTRACT(${col}, r'^(\\d+)-') AS INT64), 0) * 86400
- + CASE
-     WHEN REGEXP_CONTAINS(${col}, r'^(?:\\d+-)?\\d+:\\d{2}:\\d{2}$')
-       THEN SAFE_CAST(REGEXP_EXTRACT(${col}, r'(\\d+):\\d{2}:\\d{2}$') AS INT64) * 3600
-          + SAFE_CAST(REGEXP_EXTRACT(${col}, r'(\\d{2}):\\d{2}$')      AS INT64) * 60
-          + SAFE_CAST(REGEXP_EXTRACT(${col}, r'(\\d{2})$')             AS INT64)
-     WHEN REGEXP_CONTAINS(${col}, r'^\\d+:\\d{2}$')
-       THEN SAFE_CAST(REGEXP_EXTRACT(${col}, r'^(\\d+):') AS INT64) * 60
-          + SAFE_CAST(REGEXP_EXTRACT(${col}, r'(\\d{2})$') AS INT64)
-     ELSE 0
-   END)`;
-}
-
-const SHERLOCK_ELAPSED = slurmDurationToSeconds("`TimeUsed`");
-
 /**
- * sacct CPU-time strings (`TotalCPU`): `MM:SS.mmm` under an hour, `[D-]HH:MM:SS` above it. Unlike
- * `slurmDurationToSeconds`, the seconds field may carry a fractional part, and a short job's value
- * is *only* `MM:SS.mmm` — the parser above would read every one of those as 0.
+ * sacct CPU-time strings (`TotalCPU`): `MM:SS.mmm` under an hour, `[D-]HH:MM:SS` above it. The
+ * seconds field may carry a fractional part, and a short job's value is *only* `MM:SS.mmm`, so a
+ * parser that expects `HH:MM:SS` would read every one of those as 0.
  */
 function slurmCpuTimeToSeconds(col) {
   return `(IFNULL(SAFE_CAST(REGEXP_EXTRACT(${col}, r'^(\\d+)-') AS INT64), 0) * 86400
@@ -68,6 +45,15 @@ export const CLUSTERS = {
     organization: "StanfordGSBSandbox",
     dataset: "slurm_stats",
     table: "yen_sacct_dump",
+    /**
+     * Redivis file-index table of cluster-config JSON (`slurm-cluster-config/1`): node and
+     * partition settings over time, cluster size, QOS limits and their change log, node outages.
+     * Built daily on the Yen by `build_cluster_config.py`; a new file is added only when something
+     * changed, and the newest file holds the full history.
+     */
+    clusterConfig: { table: "yen_cluster_config" },
+    /** First submit month in the table (a backfill loaded 2025-08-21): the "All" date preset. */
+    recordsStart: "2024-08-01",
 
     // Identity mapping: the canonical names the dashboards read *are* sacct's names.
     columns: {
@@ -166,6 +152,84 @@ export const CLUSTERS = {
       groups: false,
       agentDetection: true,
       usage: true,
+      crankiness: true,
+      overview: true,
+    },
+
+    /**
+     * The separately scheduled node sets, each the nodes in its `partitions`, used by the Overview
+     * and Crankiness tabs. A job is in the GPU pool if it ran on `gpuPartition`, or is still waiting
+     * on a partition list and asked for a GPU. Capacity changes hour by hour and comes from the
+     * cluster-config JSON in `clusterConfig.table` (node settings over time, minus nodes that were
+     * down or drained; see `lib/capacity.js`). It matters: the CPU pool was 2,432 CPUs until
+     * 2026-12-03 and 3,008 from 12-14, so a fixed figure misjudges how busy the cluster was for
+     * most of any window before that. CPUs are as Slurm counts them, i.e. hyperthreads, which is
+     * also what AllocTRES reports.
+     *
+     * `fallback` is used only when that JSON can't be read: `scontrol show node` on 2026-12-15,
+     * judged fixed over the whole window. The tabs say when it is in use.
+     */
+    pools: [
+      {
+        id: "cpu", label: "CPU nodes (normal, long, dev)", partitions: ["normal", "long", "dev"],
+        fallback: { asOf: "2026-12-15", cpus: 3008, memMB: 14957160, gpus: 0 },
+      },
+      {
+        id: "gpu", label: "GPU nodes", partitions: ["gpu"],
+        fallback: { asOf: "2026-12-15", cpus: 448, memMB: 1545300, gpus: 14 },
+      },
+    ],
+    gpuPartition: "gpu",
+
+    /**
+     * The Crankiness tab: how often users have a bad time, and whose fault it was.
+     *
+     * Waiting is judged against **fair share**, not raw queue time. Each hour, a pool's capacity is
+     * split max-min fairly over the users with work running or eligible to run, measured on each
+     * user's *dominant* resource (the largest of their CPU, memory and GPU shares). Someone with
+     * 1,000 jobs queued who already holds a fair slice is waiting behind their own work, which is
+     * not pain; someone below their slice who could start one more job within it is **starved**.
+     *
+     * Fair share is computed per pool (`pools` above), against the capacity the pool had that hour.
+     *
+     * `capReasons` / `nodeReasons` classify a wait by the job's `Reason`. On a job that started,
+     * that is the last reason it was recorded as waiting, and it is informative: over 2026-11-15 to
+     * 12-13, jobs whose reason was QOSMaxJobsPerUserLimit waited a median 3.75 days after becoming
+     * eligible, jobs at ReqNodeNotAvail 3.2 days, and jobs with no reason 1 minute.
+     *
+     * `notWaitingReasons`: a job that never started and is held, blocked on a dependency or
+     * throttled by its own array limit was never waiting for resources. Neither was one with
+     * `Restarts` > 0 and no start: those are "launch failed requeued held" jobs, some pending since
+     * May. Jobs that did start need no such rule: `Eligible` already moves past holds, array
+     * throttles and dependencies (JobHeldUser jobs: median 3.6 days from submit to eligible).
+     *
+     * `maxPendingDays` caps how long a job that never started can count as waiting. One job has sat
+     * in RESV_DEL_HOLD since 2026-09-18 with no reason recorded; without a cap it would mark its
+     * owner starved for months. 30 days is longer than any real wait seen (24 days, 2026-11).
+     */
+    crankiness: {
+      capReasons: "^(QOSMax|QOSGrp|AssocMax|AssocGrp|MaxCpuPerAccount|MaxJobsPerAccount)",
+      nodeReasons: "^(ReqNodeNotAvail|NodeDown|PartitionDown|PartitionInactive|Reservation|ResvDeleted)",
+      notWaitingReasons: [
+        "JobHeldUser", "JobHeldAdmin", "Dependency", "DependencyNeverSatisfied", "BeginTime",
+        "JobArrayTaskLimit",
+      ],
+      maxPendingDays: 30,
+      // A user-week counts as a bad week if any one of these is met.
+      //
+      // `waitHours` applies to starved hours and to system waits alike, and the tab lets you change
+      // it (`waitHoursOptions`). 24 is the default because lower bars flag almost everyone: over
+      // 2026-11-15 to 12-13, 68% of active user-weeks had at least 4 starved hours, 47% at least 12,
+      // 30% at least 24 and 17% at least 48. A day of being starved in a week is a bad week; four
+      // scattered hours is a busy cluster.
+      thresholds: {
+        waitHours: 24,
+        waitHoursOptions: [4, 12, 24, 48],
+        oomMinSeconds: 3600, // an out-of-memory failure after running at least this long
+        gaveUpMinMinutes: 60, // cancelled their own job after waiting at least this long
+      },
+      // Ended by the system rather than by the job or its owner.
+      interruptedStates: ["NODE_FAIL", "BOOT_FAIL", "PREEMPTED"],
     },
 
     /**
@@ -328,6 +392,8 @@ export const CLUSTERS = {
     // Written by the same pipeline as the Yen's (gsbdarc/slurm-stats-yens, `sherlock` config):
     // nightly since 2026-10-09, backfilled to 2025-12-24.
     table: "sherlock_sacct_dump",
+    /** Sherlock keeps about six months of accounting; the first dump reached back to here. */
+    recordsStart: "2025-12-24",
 
     // The Yen's sacct names, plus the one column that differs in meaning.
     columns: {
@@ -384,6 +450,11 @@ export const CLUSTERS = {
       groups: true,
       agentDetection: true,
       usage: true,
+
+      // Scope is GSB's slice of a shared cluster, so fair share over it, or its size and how busy
+      // it was, means nothing.
+      crankiness: false,
+      overview: false,
     },
 
     /**
@@ -456,157 +527,6 @@ export const CLUSTERS = {
       "accounts. History starts 2025-12-24, because Sherlock keeps about six months. Memory, CPU " +
       "and GPU usage start with jobs that finished on or after 2026-04-01. Jobs cancelled before " +
       "they ever became eligible to run are not recorded. They used no resources.",
-  },
-
-  /**
-   * TEMPORARY (#14): the squeue-based Sherlock view, kept reachable while it and the sacct view
-   * run side by side, so the two can be compared. Remove this entry when the squeue collector is
-   * retired.
-   */
-  "sherlock-squeue": {
-    id: "sherlock-squeue",
-    label: "Sherlock (squeue)",
-    title: "Sherlock Slurm Statistics (GSB, squeue snapshots)",
-
-    organization: "StanfordGSBSandbox",
-    dataset: "slurm_stats",
-    table: "sherlock_squeue_dump",
-
-    columns: {
-      jobId: "JobID", // string; array tasks carry a `_N` suffix and count as separate jobs
-      jobName: "JobName",
-      user: "User",
-      partition: "Partition",
-      state: "State", // only RUNNING / PENDING / COMPLETING / CONFIGURING are ever observed
-      ncpus: "CPUs",
-      reqMem: "MinMemory",
-      elapsed: "TimeUsed", // string, not seconds — see elapsedSecondsSql
-      submit: "SubmitTime",
-      start: "StartTime",
-      // `EndTime` exists but is documented as "actual or expected". Since a squeue snapshot never
-      // sees a finished job, it is *always* the scheduler's estimate — one pending job in the table
-      // carries 6,539 different EndTime values as the estimate churns. Mapping it to null keeps an
-      // estimate from being displayed as a fact.
-      end: null,
-      // `NodeList` is the assigned-nodes column and is clean: 0 of 859,296 rows start with "(".
-      // The parenthesised pending reasons live in the separate `NodeListReason` column.
-      nodeList: "NodeList",
-      // A squeue snapshot has no submission-provenance columns, so agent detection is impossible
-      // here. Mapped to null so a shared code path emits no SQL against a column Sherlock lacks.
-      workDir: null,
-      submitLine: null,
-      // The PI group, and the dimension GSB work is actually organised by on Sherlock.
-      //
-      // Verified: group is a function of user — 23 groups over 91 users, and no user has ever
-      // appeared under two — so aggregating by group is unambiguous and a user's group can be
-      // carried alongside their row without a second grouping key. It matches `Account` except for
-      // 135 jobs (group `hlustig`, account `callende`). NULL for 67,955 of 165,906 jobs, every one
-      // of them submitted before ~December 2025 — see issue #6.
-      group: "Group",
-    },
-
-    /**
-     * PARTITION — (JobID, SubmitTime). Verified: 859,296 raw rows collapse to 165,906 jobs, exactly
-     * the distinct (JobID, SubmitTime) count. JobID alone gives 147,129, so SubmitTime is doing real
-     * work separating reused IDs.
-     *
-     * ORDER — there is **no snapshot timestamp column** in the dump, so "latest snapshot" is not
-     * directly expressible. Largest observed runtime is the stand-in, and it has to be ordered on
-     * the *parsed* seconds rather than the raw string: `TimeUsed` is written `MM:SS` / `HH:MM:SS` /
-     * `D-HH:MM:SS`, so lexical ordering would rank '9:00' above '10:00:00'. Ties are the common case
-     * (307,370 rows read '0:00'), which is exactly why `TO_JSON_STRING(t)` is required to make this
-     * a total order — without it ROW_NUMBER picks arbitrarily and runtimes change between identical
-     * queries, the bug that had to be fixed on the Yen side.
-     *
-     * Verified against the live table: the deduped row carries the maximum observed elapsed for all
-     * 165,906 jobs (0 mismatches).
-     */
-    dedup: {
-      partition: "`JobID`, `SubmitTime`",
-      order: `${SHERLOCK_ELAPSED} DESC, TO_JSON_STRING(t)`,
-    },
-
-    elapsedSecondsSql: SHERLOCK_ELAPSED,
-
-    /**
-     * No EC2 cost: that model bills real elapsed time, and a last-seen runtime would understate
-     * every long job without any way to say by how much. No terminal states: they are never
-     * observed. If the daily transform ever starts emitting true elapsed times, flip `ec2Cost`.
-     *
-     * No GPUs: the dump has no TRES/GRES column at all, so GPU counts are unknowable here.
-     *
-     * No agent detection: that reads submission provenance out of `WorkDir` / `SubmitLine`, and a
-     * squeue snapshot carries neither. This is a missing-column limit, not a policy one — if a
-     * future Sherlock dump adds them, map the columns and flip the flag.
-     */
-    features: {
-      ec2Cost: false,
-      nodeFilter: true,
-      agentDetection: false,
-      // Only RUNNING / PENDING / COMPLETING / CONFIGURING are ever recorded, so a state breakdown
-      // can only ever describe what the sampler happened to catch. Showing it invites comparisons
-      // that cannot be made, so state is dropped from this cluster's UI outright.
-      jobStates: false,
-      waitTimes: true,
-      memory: true,
-      gpus: false,
-      groups: true,
-      // squeue reports what a job holds, never what it consumed.
-      usage: false,
-    },
-
-    /**
-     * The collector is a scrontab job running once an hour at :30.
-     *
-     * Measured rather than taken on trust: there is no snapshot timestamp column, but for a job seen
-     * repeatedly the gaps between consecutive observed runtimes *are* the sampling interval — median
-     * exactly 3600s, with 425,186 gaps near 60 minutes against 150 near 30.
-     *
-     * The presence of this key is what marks a cluster's runtimes as lower bounds and turns on the
-     * sampling-bias banner. Keying that on sampling rather than on a state flag names the actual
-     * cause, and stays correct for a future cluster that records states but is still sampled.
-     */
-    sampling: { intervalSeconds: 3600, label: "hourly" },
-
-    /**
-     * squeue lists every partition a queued job is eligible for, so `Partition` can be a comma list
-     * whose order is not meaningful. Verified to be a queued-job artifact: 8,100 PENDING and 65
-     * COMPLETING jobs carry a list, and zero RUNNING or CONFIGURING ones do — a job's partition is
-     * not resolved until it is placed. Sorting the tokens takes 42 distinct values down to 28.
-     */
-    partition: { multiValued: true },
-
-    /** squeue's `%m`: a plain size like `24G` or `6000M`, with no per-CPU/per-node scope marker. */
-    memory: { kind: "plainSize" },
-
-    tresColumnCandidates: [],
-
-    /**
-     * A PENDING job's `StartTime` is the scheduler's *estimated* start, which sits in the future and
-     * churns from snapshot to snapshot. Counting it as a queue wait would produce nonsense (often
-     * negative), so wait times are restricted to jobs actually observed running.
-     */
-    waitTimeExtraSql: "`State` NOT IN ('PENDING')",
-
-    nodeList: {
-      // Defensive: `NodeList` is clean today, but if the transform ever points at NodeListReason
-      // instead, a "(Resources)" value must be dropped whole rather than split on its comma —
-      // "(ReqNodeNotAvail, UnavailableNodes:sh03-01n[01-16])" would otherwise mint 16 fake nodes.
-      rejectValuePattern: "^\\s*\\(|^None",
-      rejectNamePattern: "^\\s*$|^None",
-      namePattern: "^sh[0-9]",
-      maxTokens: 20000,
-    },
-
-    caveat:
-      "Legacy view, kept for comparison while it is retired: use \"Sherlock\" instead. " +
-      "This data comes from hourly snapshots of the live queue (squeue), not job accounting. " +
-      "A job that is submitted, runs and finishes between two snapshots is never recorded at all, " +
-      "so what you see is biased toward long-waiting and long-running jobs: counts understate " +
-      "throughput, while average runtimes and waits overstate it. Runtimes are the last value " +
-      "observed before a job left the queue, so they are lower bounds, and there is no EC2 cost " +
-      "estimate. Coverage is the sh_s-gsb group only, and CPU and memory figures are missing " +
-      "entirely for jobs submitted before December 2025 (see issue #6).",
   },
 };
 

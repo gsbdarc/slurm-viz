@@ -99,21 +99,8 @@ export function jobColumnsFor(cluster) {
     title
       .replace("{before}", cluster.usage?.beforeText || "")
       .replace("{models}", models.map((m) => `${m.model} ${m.memGiB} GiB`).join(", "));
-  // Keyed on `sampling`, not on a state flag: a runtime is a lower bound because the source samples
-  // a live queue, which is the actual cause, and stays right for a sampled cluster that does record
-  // states.
   return JOB_COLUMNS.filter((c) => !c.feature || available[c.feature]).map((c) =>
     c.title ? { ...c, title: fill(c.title) } : c,
-  ).map((c) =>
-    c.key === "ElapsedRaw" && cluster.sampling
-      ? {
-          ...c,
-          label: "Observed runtime (s)",
-          title:
-            `Last runtime seen before the job left the queue, sampled ${cluster.sampling.label} — ` +
-            "a lower bound, not the final elapsed time.",
-        }
-      : c,
   );
 }
 

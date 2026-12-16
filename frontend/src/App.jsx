@@ -3,31 +3,30 @@ import * as redivis from "redivis";
 import SummaryCards from "./components/SummaryCards";
 import JobsDashboard from "./components/JobsDashboard";
 import ClusterDashboard from "./components/ClusterDashboard";
+import OverviewDashboard from "./components/OverviewDashboard";
 import UserDashboard from "./components/UserDashboard";
 import GroupDashboard from "./components/GroupDashboard";
 import AgentsDashboard from "./components/AgentsDashboard";
 import UtilizationDashboard from "./components/UtilizationDashboard";
+import CrankinessDashboard from "./components/CrankinessDashboard";
 import { useRedivisQuery } from "./hooks/useRedivisQuery";
-import { getFilterOptions, getSamplingStats, ck } from "./redivis/queries";
+import { getFilterOptions, ck } from "./redivis/queries";
 import { CLUSTER_LIST, DEFAULT_CLUSTER, getCluster } from "./lib/clusters";
 
 const TABS = [
+  { id: "overview", label: "Overview", feature: "overview" },
   { id: "jobs", label: "Jobs" },
   { id: "cluster", label: "Cluster" },
   { id: "utilization", label: "Utilization", feature: "usage" },
   { id: "users", label: "Users" },
   { id: "groups", label: "Groups", feature: "groups" },
   { id: "agents", label: "Agents", feature: "agentDetection" },
+  { id: "crankiness", label: "Crankiness", feature: "crankiness" },
 ];
 
 /** Tabs this cluster can populate — same feature-gating idiom as `jobColumnsFor`. */
 function tabsFor(cluster) {
   return TABS.filter((t) => !t.feature || cluster.features[t.feature]);
-}
-
-function pct(part, whole) {
-  if (!whole) return "0%";
-  return `${Math.round((part / whole) * 100)}%`;
 }
 
 function daysAgo(n) {
@@ -41,6 +40,7 @@ const PRESETS = [
   { label: "30d", days: 30 },
   { label: "90d", days: 90 },
   { label: "1y", days: 365 },
+  { label: "All", days: null }, // back to the cluster's `recordsStart`
 ];
 
 function AuthButton({ authed, onAuthChange }) {
@@ -97,18 +97,18 @@ function AuthButton({ authed, onAuthChange }) {
   );
 }
 
-function DateRangePicker({ startDate, endDate, onChange }) {
+function DateRangePicker({ startDate, endDate, onChange, recordsStart }) {
   const [activePreset, setActivePreset] = useState("30d");
 
   const applyPreset = (label, days) => {
     setActivePreset(label);
-    onChange(daysAgo(days), new Date().toISOString().slice(0, 10));
+    onChange(days == null ? recordsStart : daysAgo(days), new Date().toISOString().slice(0, 10));
   };
 
   return (
     <div className="flex items-center gap-3 flex-wrap">
       <div className="flex gap-1">
-        {PRESETS.map((p) => (
+        {PRESETS.filter((p) => p.days != null || recordsStart).map((p) => (
           <button
             key={p.label}
             onClick={() => applyPreset(p.label, p.days)}
@@ -270,7 +270,8 @@ function ClusterToggle({ cluster, onChange }) {
 }
 
 export default function App() {
-  const [tab, setTab] = useState("jobs");
+  // Falls back to the first tab the cluster has (see `activeTab`) where there is no Overview.
+  const [tab, setTab] = useState("overview");
   const [startDate, setStartDate] = useState(daysAgo(30));
   const [endDate, setEndDate] = useState(new Date().toISOString().slice(0, 10));
   const [node, setNode] = useState("");
@@ -292,18 +293,6 @@ export default function App() {
   const { data: filterOptions, loading: loadingFilters } = useRedivisQuery(
     authed ? () => getFilterOptions(clusterConfig, startDate, endDate, { group, node }) : null,
     authed ? ck(clusterConfig, "filters", startDate, endDate, group || "", node || "") : null,
-  );
-
-  // How much of the record the sampler actually caught, for the range and filters on screen. Only
-  // runs where the source samples a live queue; on accounting data the figures would be nonsense.
-  const samplingOn = Boolean(authed && clusterConfig.sampling);
-  const { data: sampling } = useRedivisQuery(
-    samplingOn
-      ? () => getSamplingStats(clusterConfig, startDate, endDate, { node, group })
-      : null,
-    samplingOn
-      ? ck(clusterConfig, "sampling", startDate, endDate, node || "", group || "")
-      : null,
   );
 
   const nodes = filterOptions?.nodes || [];
@@ -405,6 +394,7 @@ export default function App() {
               <DateRangePicker
                 startDate={startDate}
                 endDate={endDate}
+                recordsStart={clusterConfig.recordsStart}
                 onChange={(s, e) => {
                   setStartDate(s);
                   setEndDate(e);
@@ -425,36 +415,26 @@ export default function App() {
             </div>
           </div>
 
-          {/* An undercounted total must not read as authoritative. The measured figures are appended
-              once they arrive rather than gated behind a loading state, so the warning is never
-              absent and the banner does not reflow on every date change. */}
+          {/* What this cluster's data does and doesn't cover, as a standing banner. */}
           {clusterConfig.caveat && (
             <div className="bg-illuminating border-b border-black-20">
               <div className="max-w-7xl mx-auto px-4 py-2 text-xs text-black-su leading-snug">
                 {clusterConfig.caveat}
-                {sampling && sampling.jobs > 0 && (
-                  <>
-                    {" "}
-                    <span className="font-semibold">
-                      In this range, {pct(sampling.single_snapshot, sampling.jobs)} of{" "}
-                      {sampling.jobs.toLocaleString()} jobs were caught in only one{" "}
-                      {clusterConfig.sampling.label} snapshot, and{" "}
-                      {pct(sampling.never_ran, sampling.jobs)} were never observed running.
-                    </span>
-                  </>
-                )}
               </div>
             </div>
           )}
 
           <main className="max-w-7xl mx-auto px-4 py-4">
-            <SummaryCards {...panelProps} />
+            {/* The Overview has its own tiles, over the whole cluster; these follow the filters. */}
+            {activeTab !== "overview" && <SummaryCards {...panelProps} />}
+            {activeTab === "overview" && <OverviewDashboard {...panelProps} />}
             {activeTab === "jobs" && <JobsDashboard {...panelProps} />}
             {activeTab === "cluster" && <ClusterDashboard {...panelProps} />}
             {activeTab === "utilization" && <UtilizationDashboard {...panelProps} />}
             {activeTab === "users" && <UserDashboard {...panelProps} />}
             {activeTab === "groups" && <GroupDashboard {...panelProps} />}
             {activeTab === "agents" && <AgentsDashboard {...panelProps} />}
+            {activeTab === "crankiness" && <CrankinessDashboard {...panelProps} />}
           </main>
         </>
       )}

@@ -8,13 +8,18 @@ dashboard between the two clusters.
 
 ## Features
 
+- **Overview** (Yen only) — how big the cluster was and how that changed, how busy each node pool
+  was against the capacity actually up, users per period (returning and new), a list of node, QOS
+  and outage changes, and the QOS limits in force. See [Cluster config](#cluster-config) below
 - **Jobs** — browse, filter, and sort job records; view submission timelines and queue wait times
 - **Cluster** — partition utilization, CPU usage, and node counts
 - **Users** — top users by CPU hours, job count, and EC2 cost; usage over time
 - **Groups** — top PI groups by CPU hours and job count (Sherlock only — see below)
+- **Crankiness** (Yen only) — how often users have a bad week: starved of their fair share, stuck on
+  outages, out of memory, giving up, or losing jobs to the system
 - **EC2 equivalent cost** — every job priced as the cheapest EC2 instance that fits its requested
   CPU / RAM / GPU, billed for elapsed time (Yen only — see below)
-- Date range presets (7d / 30d / 90d / 1y) and custom date selection
+- Date range presets (7d / 30d / 90d / 1y / All) and custom date selection
 - Filter by node (e.g. `yen-gpu4`, `sh03-08n27`) and by group across all tabs, plus partition, user,
   and job state
 
@@ -26,8 +31,7 @@ should mean adding an entry there and nothing else.
 ## EC2 cost estimates
 
 Shown for **Yen only.** Sherlock isn't billed by the hour, so an EC2-equivalent figure would answer a
-question nobody is asking there. (The legacy squeue view couldn't have shown one anyway: it has no
-real elapsed times.)
+question nobody is asking there.
 
 Costs are an **estimate for comparison, not a quote.** Each job is matched to the cheapest instance
 in a hardcoded catalog (`c6i` / `m6i` / `r6i` / `x2idn` / `g5` / `p4d` / `p5`) that satisfies its
@@ -82,16 +86,20 @@ All tables live in
 [`StanfordGSBSandbox/slurm_stats`](https://redivis.com/StanfordGSBSandbox/datasets/slurm_stats) on
 Redivis.
 
-| | Yen (`yen_sacct_dump`) | Sherlock (`sherlock_sacct_dump`) | Sherlock (squeue), legacy (`sherlock_squeue_dump`) |
-|---|---|---|---|
-| Source | `sacct`, job *accounting* | `sacct`, job *accounting* | `squeue`, hourly snapshot of the *live queue* |
-| Rows per job | one per daily pull it overlaps | one per daily pull it overlaps | one per hourly snapshot |
-| Terminal states | `COMPLETED` / `FAILED` / `TIMEOUT` … | the same | **never observed** |
-| Elapsed time | `ElapsedRaw`, final | `ElapsedRaw`, final | last-seen runtime, a **lower bound** |
-| Usage (memory, CPU, GPU) | jobs submitted from 2026-01-22 | jobs finished from 2026-04-01 | none |
-| History from | 2024-08 | 2025-12-24 | 2025-06 |
-| Scope | whole cluster | GSB work (see below) | the `sh_s-gsb` group only |
-| PI group | not recorded | `Account` | `Group` |
+| | Yen (`yen_sacct_dump`) | Sherlock (`sherlock_sacct_dump`) |
+|---|---|---|
+| Source | `sacct`, job *accounting* | `sacct`, job *accounting* |
+| Rows per job | one per daily pull it overlaps | one per daily pull it overlaps |
+| Terminal states | `COMPLETED` / `FAILED` / `TIMEOUT` … | the same |
+| Elapsed time | `ElapsedRaw`, final | `ElapsedRaw`, final |
+| Usage (memory, CPU, GPU) | jobs submitted from 2026-01-22 | jobs finished from 2026-04-01 |
+| History from | 2024-08 | 2025-12-24 |
+| Scope | whole cluster | GSB work (see below) |
+| PI group | not recorded | `Account` |
+| Cluster config (size, QOS, outages) | `yen_cluster_config` | none |
+
+The squeue-snapshot Sherlock view (`sherlock_squeue_dump`) was removed on 2026-12-15, once the sacct
+view had replaced it. Its table and collector are untouched.
 
 Every dump records a job more than once, so every query first collapses it to one row per job
 with a `ROW_NUMBER()` CTE. The partition and ordering keys differ per cluster and carry their
@@ -152,32 +160,29 @@ tab shows one account per user, so those 4 appear under one of their two.
 The Yen's dump has no usable group (`Account` and `Group` are constant there), so the tab and the
 filter don't appear on the Yen.
 
-### The legacy squeue view (being retired)
+### Cluster config
 
-`Sherlock (squeue)` in the toggle is the old view, backed by `sherlock_squeue_dump`. It stays only
-while the two pipelines run side by side, so they can be compared. Remove its entry from
-`clusters.js` when the squeue collector is retired. Its limits all follow from one fact: `squeue`
-only sees a job while it is still queued or running.
+`yen_cluster_config` is a Redivis **file-index table** of JSON files (schema
+`slurm-cluster-config/1`), one per change. The newest file is current and holds the whole history:
 
-- **Every statistic is survivorship-biased.** The collector runs hourly, so a job submitted, run and
-  finished between two snapshots is never recorded. In September 2026 it saw 18,792 jobs, where
-  sacct counted 67,186 (sacct's scope is also wider). The caveat banner quantifies the bias for
-  whatever is on screen.
-- **No job states, no end time, no usage, no GPU counts, no EC2 cost.** Only `RUNNING`, `PENDING`,
-  `COMPLETING` and `CONFIGURING` are ever observed. `EndTime` is always the scheduler's estimate.
-  The dump has no TRES column.
-- **Runtimes are lower bounds**: `TimeUsed` is the last value seen, ordered on the parsed seconds
-  (lexically, `9:00` would outrank `10:00:00`).
-- **Queue waits exclude pending jobs**, whose `StartTime` is a forecast.
-- **CPU, memory and `Group` are missing before December 2025.** See
-  [issue #6](https://github.com/gsbdarc/slurm-viz/issues/6).
+- `periods`: node settings (CPUs, memory, GPUs) and partition settings over time, each in force
+  from its `from` until the next. Back to 2023-09 from snapshots of DST's Slurm config history,
+  then from `scontrol`.
+- `cluster_tres`: slurmdbd's own record of the cluster's total size each time it changed (from
+  2026-01-22), used to date node changes and to cross-check `periods`.
+- `qos` and `qos_changes`: QOS limits now, and slurmdbd's change log of them (from 2026-01-22).
+- `outages`: node down / drained / rebooting events from slurmdbd. An outage is cut short at the
+  first job that started on the node after it began, because slurmdbd sometimes leaves one open
+  after the node is back (yen15: recorded down 2026-09-24 to 11-16, but ran jobs from 09-24 17:12).
 
-Provenance:
-- **Collection:** `/oak/stanford/schools/gsb/private/slurm_stats/squeue_by_group.sh sh_s-gsb`, run
-  hourly at `30 * * * *` from Sherlock's scrontab (owner: @alexstorer).
-- **Transform and upload:** `squeue-daily-dump.sh` in
-  `/oak/stanford/schools/gsb/private/slurm_stats/scripts/`, from scrontab daily at 16:20 (owner:
-  mpjiang).
+The Overview and Crankiness tabs read it to get capacity hour by hour. Without it they fall back to
+fixed capacities in `clusters.js` and say so.
+
+It is built on the Yen by `~/slurm-qos-etl/cluster_config/run.sh` (owner: astorer): `dump.sh` reads
+`sacctmgr` and `scontrol`, `build_cluster_config.py` merges that into the previous JSON, and
+`publish_cluster_config.py` uploads the result only if its MD5 differs from the newest file in
+Redivis. The build is deterministic, so an unchanged cluster writes nothing. History is merged,
+never replaced, so a second slurmdbd wipe would not lose it.
 
 ### Derived columns
 
@@ -185,8 +190,7 @@ Notes on the columns the dashboard derives:
 
 - Requested memory is parsed with its unit suffix. sacct's `ReqMem` also carries the older per-CPU
   (`4Gc`) / per-node (`64Gn`) scope markers; a `c` value is multiplied by `NCPUS` to get the job's
-  total request, and a bare number is read as raw bytes. squeue's `MinMemory` has no scope marker,
-  and a bare number there means megabytes.
+  total request, and a bare number is read as raw bytes.
 - GPU counts come from `gres/gpu=N` in `AllocTRES` (typed forms like `gres/gpu:a30=N` also match).
   The TRES column is resolved by probing the table's schema, so the dashboard still loads — with
   GPU counts of zero — if the dump lacks one.
