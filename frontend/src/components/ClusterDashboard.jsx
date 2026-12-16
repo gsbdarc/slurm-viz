@@ -42,12 +42,7 @@ function fmtDuration(seconds) {
 export default function ClusterDashboard({ cluster, startDate, endDate, node, group }) {
   const showMemory = cluster.features.memory;
   const showWaits = cluster.features.waitTimes;
-  // Where runtimes are last-seen values rather than final ones, an average of them is an average of
-  // lower bounds, and the column heading should not pretend otherwise.
-  const durationLabel = cluster.sampling ? "Avg Observed Runtime" : "Avg Duration";
-  const durationTitle = cluster.sampling
-    ? `Averaged over last-seen runtimes from ${cluster.sampling.label} snapshots — a lower bound.`
-    : undefined;
+  const durationLabel = "Avg Duration";
 
   const { data, loading, error } = useRedivisQuery(
     () => getClusterUtilization(cluster, startDate, endDate, { node, group }),
@@ -111,7 +106,7 @@ export default function ClusterDashboard({ cluster, startDate, endDate, node, gr
       },
     ];
   })();
-  const cpuHoursLabel = cluster.sampling ? "Observed CPU-Hours" : "CPU-Hours";
+  const cpuHoursLabel = "CPU-Hours";
 
   // A node filter narrows this tab to one machine, which usually leaves a single partition. A
   // one-slice pie and a lone bar convey nothing the table below doesn't state more precisely, so
@@ -224,7 +219,7 @@ export default function ClusterDashboard({ cluster, startDate, endDate, node, gr
                 {showMemory && (
                   <th className="px-4 py-2 font-medium text-black-su">Avg RAM/Job</th>
                 )}
-                <th className="px-4 py-2 font-medium text-black-su" title={durationTitle}>
+                <th className="px-4 py-2 font-medium text-black-su">
                   {durationLabel}
                 </th>
                 {showWaits && (

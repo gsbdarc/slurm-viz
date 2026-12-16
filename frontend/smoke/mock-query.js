@@ -103,7 +103,88 @@ export const DATA = {
     ],
   },
   utilJobs: { jobs: [job("1")], total: 1 },
-  sampling: { jobs: 100, never_ran: 5, single_snapshot: 40 },
+  overview: {
+    unit: "week",
+    load: [
+      { day: "2026-08-30", pool: "cpu", cpu: 1800.5, mem_mb: 9e6, gpu: 0 },
+      { day: "2026-08-30", pool: "gpu", cpu: 90, mem_mb: 3e5, gpu: 6.5 },
+      { day: "2026-08-31", pool: "cpu", cpu: 2100, mem_mb: 1e7, gpu: 0 },
+    ],
+    users: [
+      { period: "2026-08-23", users: 40, new_users: 2 },
+      { period: "2026-08-30", users: 35, new_users: 0 },
+    ],
+    totals: { users: 52, new_users: 2, records_start: "2024-08-01", through: "2026-08-31" },
+    // A small cluster config: one node added mid-range, a QOS change, and an outage taking out the
+    // whole CPU pool, so the change list, outage tile and size chart all get rows.
+    config: {
+      file: "yen_cluster_config_20260901T0600.json",
+      config: {
+        schema: "slurm-cluster-config/1",
+        cluster: "yen",
+        periods: [
+          {
+            from: "2026-01-01T00:00:00", source: "git",
+            nodes: { yen10: { cpus: 256, mem_mb: 1031580, gpus: 0 }, "yen-gpu1": { cpus: 64, mem_mb: 257360, gpus: 4 } },
+            partitions: {
+              normal: { nodes: ["yen10"], max_time: "2-00:00:00", qos: "normal" },
+              gpu: { nodes: ["yen-gpu1"], max_time: "1-00:00:00", qos: "gpu" },
+            },
+          },
+          {
+            from: "2026-08-30T12:00:00", source: "scontrol",
+            nodes: {
+              yen10: { cpus: 256, mem_mb: 1031580, gpus: 0 },
+              yen11: { cpus: 512, mem_mb: 1547470, gpus: 0 },
+              "yen-gpu1": { cpus: 64, mem_mb: 257360, gpus: 4 },
+            },
+            partitions: {
+              normal: { nodes: ["yen10", "yen11"], max_time: "2-00:00:00", qos: "normal" },
+              gpu: { nodes: ["yen-gpu1"], max_time: "1-00:00:00", qos: "gpu" },
+            },
+          },
+        ],
+        cluster_tres: [{ from: "2026-01-22T00:00:00", to: null, cpu: 320, mem_mb: 1, gpu: 4, node: 2 }],
+        qos: {
+          normal: { priority: 0, max_tres_pu: { cpu: 1024, mem_mb: 3072000, gpu: 2 }, max_jobs_pu: 150, max_submit_pu: 1024, max_wall_min: null, grp_tres: {} },
+          gpu: { priority: 300, max_tres_pu: { gpu: 4 }, max_jobs_pu: 5, max_submit_pu: 20, max_wall_min: 1440, grp_tres: {} },
+        },
+        qos_changes: [
+          { time: "2026-01-22T11:54:32", action: "modify", qos: "normal", set: { max_tres_pu: { cpu: 512 }, max_jobs_pu: 100 } },
+          { time: "2026-08-30T16:59:09", action: "modify", qos: "normal", set: { max_tres_pu: { cpu: 1024, mem_mb: 3072000, gpu: 2 }, max_jobs_pu: 150 } },
+        ],
+        outages: [
+          { node: "yen10", start: "2026-08-24T00:24:50", end: "2026-08-24T10:48:12", state: "DOWN*", reason: "Not responding" },
+          { node: "yen-gpu1", start: "2026-08-31T09:00:00", end: null, state: "DRAIN", reason: "testing" },
+        ],
+      },
+    },
+  },
+  crankiness: {
+    users: [
+      { week: "2026-08-23", User: "alice", starved_hours: 30, system_wait_hours: 0, selfq_hours: 5,
+        cap_hours: 0, oom_jobs: 1, oom_core_hours: 12.5, gave_up_jobs: 0, interrupted_jobs: 0 },
+      { week: "2026-08-23", User: "bob", starved_hours: 0, system_wait_hours: 0, selfq_hours: 40,
+        cap_hours: 3, oom_jobs: 0, oom_core_hours: 0, gave_up_jobs: 0, interrupted_jobs: 0 },
+      { week: "2026-08-30", User: "alice", starved_hours: 2, system_wait_hours: 26, selfq_hours: 0,
+        cap_hours: 0, oom_jobs: 0, oom_core_hours: 0, gave_up_jobs: 2, interrupted_jobs: 1 },
+    ],
+    daily: [
+      { day: day, state: "starved", user_hours: 20, users: 2 },
+      { day: day, state: "selfq", user_hours: 40, users: 1 },
+      { day: day2, state: "nodes", user_hours: 10, users: 1 },
+      { day: day2, state: "notfull", user_hours: 1, users: 1 },
+      { day: day2, state: "cap", user_hours: 3, users: 1 },
+    ],
+    hogs: [
+      { User: "bob", pool: "cpu", hours_over: 30, avg_held_share: 0.18, avg_fair_share: 0.05, avg_starved_users: 3.2 },
+    ],
+    asOf: "2026-09-21T23:00:00",
+    capacity: {
+      source: "config", file: "yen_cluster_config_20261215T1147.json",
+      segments: [{ pool: "cpu", from: "2026-08-23T00:00:00", to: "2026-09-22T00:00:00", cpus: 2432, memMB: 1, gpus: 0, down: [] }],
+    },
+  },
 };
 
 /** Cache-key names the tabs asked for, so the runner can report what was exercised. */
